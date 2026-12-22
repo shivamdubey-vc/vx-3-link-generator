@@ -1,0 +1,5 @@
+.env
+vx-link-gen
+vx3linkgen
+*.log
+failed_*.csv
