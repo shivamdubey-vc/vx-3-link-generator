@@ -43,6 +43,33 @@ type pairError struct{ msg string }
 
 func (e *pairError) Error() string { return e.msg }
 
+// sourceError: the backend could not authenticate with this source's vendor
+// (e.g. Archer's login is rate-limited or locked). Every link of the source would
+// fail the same way, and each retry is one more vendor login attempt that can
+// extend a lockout, so the source stops at once with no retry. Its links are
+// left not_run, so a later run resumes them.
+type sourceError struct{ msg string }
+
+func (e *sourceError) Error() string { return e.msg }
+
+// vendorAuthSignatures are the backend's error texts for a failed vendor login.
+var vendorAuthSignatures = []string{"authentication failed", "too many authentication attempts"}
+
+// vendorAuthFailed reports whether a 5xx/429 from /generate-link is a vendor-auth
+// failure rather than a transient error.
+func vendorAuthFailed(status int, msg string) bool {
+	if !retryable(status) {
+		return false
+	}
+	m := strings.ToLower(msg)
+	for _, sig := range vendorAuthSignatures {
+		if strings.Contains(m, sig) {
+			return true
+		}
+	}
+	return false
+}
+
 type APIClient struct {
 	base       string
 	adminToken string
@@ -303,6 +330,8 @@ func (a *APIClient) createLink(ctx context.Context, ts *tokenStore, p *pacer, re
 			return 0, &affiliateError{"generate-link still 401 after a fresh proxy token"}
 		case !retryable(status):
 			return 0, &pairError{apiError(status, body)}
+		case vendorAuthFailed(status, apiError(status, body)):
+			return 0, &sourceError{"vendor auth failed: " + apiError(status, body)}
 		default:
 			lastErr = apiError(status, body)
 		}

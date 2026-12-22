@@ -21,6 +21,7 @@ type fakeBackend struct {
 	linkCalls   map[string]int // asin|name -> attempts
 	loginStatus map[string]int
 	linkStatus  func(asin, name string, attempt int) int
+	linkBody    func(asin string) string // optional response body for /generate-link
 }
 
 func newFakeBackend(t *testing.T, fb *fakeBackend) *httptest.Server {
@@ -51,6 +52,9 @@ func newFakeBackend(t *testing.T, fb *fakeBackend) *httptest.Server {
 				st = fb.linkStatus(req.ASIN, req.LinkName, fb.linkCalls[key])
 			}
 			w.WriteHeader(st)
+			if fb.linkBody != nil {
+				w.Write([]byte(fb.linkBody(req.ASIN)))
+			}
 		}
 	}))
 	t.Cleanup(srv.Close)

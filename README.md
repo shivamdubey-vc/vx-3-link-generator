@@ -51,6 +51,7 @@ Outcomes per call:
 | 409 | duplicate (counted, not an error) |
 | 401 | re-mints the proxy token once |
 | 429/5xx/network | backoff 2/8/18s, retried up to `MAX_RETRIES` times (default 3 retries = 4 attempts) |
+| 429/5xx whose error says `authentication failed` / `too many authentication attempts` (the backend could not log in to the vendor, e.g. Archer) | **no retry**: that source stops at once, its remaining links are `not_run` and resume on the next run; other sources continue. A retry would be one more vendor login and can extend a lockout. |
 | 400/403/404 | the (affiliate, ASIN) pair is dropped with the backend's error |
 | admin token rejected (`/proxy-login` 401) | the whole run stops |
 | `/proxy-login` 404/405 (route missing) | the whole run stops |

@@ -603,6 +603,13 @@ func runSource(ctx context.Context, src string, list []*pair, maxConsecFail int,
 				}
 			case resultDup:
 				consec = 0
+			case resultSourceStop:
+				reason := "source stopped: " + p.Reason
+				last := p.Reason
+				n := stopSource(list, reason)
+				logf("ERROR", "source=%s stopped: vendor auth failed not_run=%d last_err=%s dur=%s",
+					src, n, last, time.Since(t0).Round(time.Millisecond))
+				return
 			case resultGiveUp:
 				consec++
 				if maxConsecFail > 0 && consec >= maxConsecFail {
@@ -648,17 +655,19 @@ func stopSource(list []*pair, reason string) int {
 type resultKind int
 
 const (
-	resultCreated  resultKind = iota
-	resultDup                 // already existed (409)
-	resultGiveUp              // still failing after the retries: counts toward the source breaker
-	resultPairDrop            // affiliate- or pair-specific refusal: the pair is dropped, the source carries on
-	resultStop                // the run is stopping (fatal error or cancelled)
+	resultCreated    resultKind = iota
+	resultDup                   // already existed (409)
+	resultGiveUp                // still failing after the retries: counts toward the source breaker
+	resultPairDrop              // affiliate- or pair-specific refusal: the pair is dropped, the source carries on
+	resultStop                  // the run is stopping (fatal error or cancelled)
+	resultSourceStop            // the source's vendor auth failed: stop this source at once
 )
 
 // handleResult records one call's outcome on the pair and reports its kind.
 func handleResult(p *pair, name string, out linkOutcome, err error, setFatal func(error), ctx context.Context) resultKind {
 	var ae *affiliateError
 	var pe *pairError
+	var se *sourceError
 	switch {
 	case err == nil && out == outcomeCreated:
 		p.Created++
@@ -679,6 +688,11 @@ func handleResult(p *pair, name string, out linkOutcome, err error, setFatal fun
 		}
 		p.todo, p.dead = nil, true
 		return resultStop
+	case errors.As(err, &se):
+		// The link is put back so stopSource counts it as not run with the rest.
+		p.todo = append([]string{name}, p.todo...)
+		p.Reason = err.Error()
+		return resultSourceStop
 	case errors.As(err, &ae), errors.As(err, &pe):
 		p.Failed += 1 + len(p.todo)
 		p.Reason = err.Error()
