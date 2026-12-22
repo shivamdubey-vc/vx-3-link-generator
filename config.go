@@ -50,8 +50,13 @@ type Config struct {
 	SubID     string
 
 	RateMultiplier float64
-	DirectInterval time.Duration
-	MaxRetries     int
+	// Night window (IST): between NightStart and NightEnd (minutes since IST
+	// midnight; the window may wrap past midnight) sources are paced at
+	// NightMultiplier instead of RateMultiplier.
+	NightMultiplier      float64
+	NightStart, NightEnd int
+	DirectInterval       time.Duration
+	MaxRetries           int
 	// SourceMaxConsecutiveFailures stops a source after this many links in a row
 	// gave up after their retries (SOURCE_MAX_CONSECUTIVE_FAILURES, default 10;
 	// 0 disables). Other sources are unaffected.
@@ -140,6 +145,18 @@ func loadConfig() (*Config, error) {
 	if cfg.RateMultiplier, err = envFloat("RATE_MULTIPLIER", 5); err != nil {
 		return nil, err
 	}
+	if cfg.NightMultiplier, err = envFloat("NIGHT_RATE_MULTIPLIER", 2); err != nil {
+		return nil, err
+	}
+	if cfg.NightMultiplier == 0 {
+		cfg.NightMultiplier = 2
+	}
+	if cfg.NightStart, err = envClock("NIGHT_START", "23:00"); err != nil {
+		return nil, err
+	}
+	if cfg.NightEnd, err = envClock("NIGHT_END", "07:00"); err != nil {
+		return nil, err
+	}
 	directMS, err := envInt("DIRECT_INTERVAL_MS", 1000)
 	if err != nil {
 		return nil, err
@@ -175,6 +192,8 @@ func loadConfig() (*Config, error) {
 		return nil, fmt.Errorf("SOURCE_MAX_CONSECUTIVE_FAILURES must be >= 0")
 	case cfg.RateMultiplier <= 0:
 		return nil, fmt.Errorf("RATE_MULTIPLIER must be > 0")
+	case cfg.NightMultiplier < 0:
+		return nil, fmt.Errorf("NIGHT_RATE_MULTIPLIER must be > 0")
 	case !identRe.MatchString(cfg.Prefix):
 		return nil, fmt.Errorf("DB_TABLE_PREFIX may only contain letters, digits and '_'")
 	}
@@ -234,6 +253,22 @@ func envFloat(k string, def float64) (float64, error) {
 	return f, nil
 }
 
+// envClock reads an HH:MM (24h) env value as minutes since midnight.
+func envClock(k, def string) (int, error) {
+	v := strings.TrimSpace(os.Getenv(k))
+	if v == "" {
+		v = def
+	}
+	t, err := time.Parse("15:04", v)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be HH:MM (24h): %q", k, v)
+	}
+	return t.Hour()*60 + t.Minute(), nil
+}
+
+// clockString renders minutes since midnight as HH:MM.
+func clockString(m int) string { return fmt.Sprintf("%02d:%02d", m/60, m%60) }
+
 // sourceKey normalises a campaign/source label to the backend's network key
 // (linkSourceKey in vx-3-backend generate_link_source.go).
 func sourceKey(s string) string {
@@ -247,21 +282,69 @@ func sourceKey(s string) string {
 	return k
 }
 
-// intervalFor returns the pause between two link calls on one source:
-// <SOURCE>_INTERVAL_MS if set, DIRECT_INTERVAL_MS for direct (the backend does
-// not throttle it), else the backend interval × RATE_MULTIPLIER.
-func (c *Config) intervalFor(source string) (time.Duration, error) {
+// istZone is India Standard Time. A fixed offset (IST has no DST), so the night
+// window does not depend on tzdata being installed on the host.
+var istZone = time.FixedZone("IST", 5*3600+30*60)
+
+// intervalSched is one source's pause between two link calls: Day outside the
+// IST night window, Night inside it. A constant pause has Day == Night.
+type intervalSched struct {
+	Day, Night           time.Duration
+	NightStart, NightEnd int // minutes since IST midnight
+}
+
+func constSched(d time.Duration) intervalSched { return intervalSched{Day: d, Night: d} }
+
+// at returns the pause for a call made at now, and whether now is in the night window.
+func (s intervalSched) at(now time.Time) (time.Duration, bool) {
+	if s.Day == s.Night {
+		return s.Day, false
+	}
+	if inNight(now, s.NightStart, s.NightEnd) {
+		return s.Night, true
+	}
+	return s.Day, false
+}
+
+func (s intervalSched) String() string {
+	if s.Day == s.Night {
+		return s.Day.String()
+	}
+	return "day:" + s.Day.String() + " night:" + s.Night.String()
+}
+
+// inNight reports whether now (any zone) falls in [start, end) on the IST
+// clock. start > end means the window wraps past midnight; start == end is empty.
+func inNight(now time.Time, start, end int) bool {
+	t := now.In(istZone)
+	m := t.Hour()*60 + t.Minute()
+	if start <= end {
+		return m >= start && m < end
+	}
+	return m >= start || m < end
+}
+
+// intervalFor returns the pause schedule between two link calls on one source:
+// <SOURCE>_INTERVAL_MS if set (day and night), DIRECT_INTERVAL_MS for direct
+// (the backend does not throttle it), else the backend interval × RATE_MULTIPLIER
+// by day and × NIGHT_RATE_MULTIPLIER in the IST night window.
+func (c *Config) intervalFor(source string) (intervalSched, error) {
 	key := strings.ToUpper(source) + "_INTERVAL_MS"
 	if source != "direct" {
 		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 			ms, err := strconv.Atoi(v)
 			if err != nil || ms < 0 {
-				return 0, fmt.Errorf("%s must be a non-negative integer: %q", key, v)
+				return intervalSched{}, fmt.Errorf("%s must be a non-negative integer: %q", key, v)
 			}
-			return time.Duration(ms) * time.Millisecond, nil
+			return constSched(time.Duration(ms) * time.Millisecond), nil
 		}
 	}
-	return computeInterval(source, c.RateMultiplier, c.DirectInterval), nil
+	day := computeInterval(source, c.RateMultiplier, c.DirectInterval)
+	night := day
+	if c.NightMultiplier > 0 {
+		night = computeInterval(source, c.NightMultiplier, c.DirectInterval)
+	}
+	return intervalSched{Day: day, Night: night, NightStart: c.NightStart, NightEnd: c.NightEnd}, nil
 }
 
 func computeInterval(source string, multiplier float64, direct time.Duration) time.Duration {

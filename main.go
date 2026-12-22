@@ -12,16 +12,20 @@
 // re-runs fill only the gap.
 //
 // Each source (levanta, archer, …) is paced RATE_MULTIPLIER (default 5) times
-// slower than vx-3-backend's own limiter; sources run in parallel.
+// slower than vx-3-backend's own limiter, and NIGHT_RATE_MULTIPLIER (default 2)
+// times slower during the IST night window NIGHT_START..NIGHT_END (default
+// 23:00-07:00); the pace is re-chosen on every call. Sources run in parallel.
 //
-// Usage:
+// Usage (one run, then exit):
 //
-//	vx-link-gen [--refresh-asins=true] [--refresh-affiliates=true]
+//	vx-link-gen --once [--refresh-asins=true] [--refresh-affiliates=true] [--recompute]
 //	            [--create-links=true] [--as-of=YYYY-MM-DD] [--dry-run] [--env=/path/to/.env]
 //
-// Cron (every Monday 03:00):
+// Any run flag implies --once. With no run flag the binary is a service, like
+// vx-3-report (server.go): a Gin server on LINKGEN_ADDR that starts a run on
+// POST /api/v1/links/run (header X-Link-Cron-Key = LINKGEN_CRON_KEY). Cron, every Monday 03:00:
 //
-//	0 3 * * 1 cd /opt/vx-link-gen && flock -n /tmp/vxlinks.lock ./vx-link-gen >> links.log 2>&1
+//	0 3 * * 1 /usr/local/bin/vx-3-link-generator-run >> /home/ubuntu/vx-dev/vx-3-link-generator/cron.log 2>&1
 package main
 
 import (
@@ -54,7 +58,7 @@ type pair struct {
 	Affiliate string
 	ASIN      string
 	Campaign  campaignPick
-	Interval  time.Duration
+	Interval  intervalSched
 
 	Wanted, Existing, Created, Dup, Failed, NotRun int
 	Skip                                           string // why the pair was not attempted
@@ -76,6 +80,7 @@ func run() int {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	dryRun := flag.Bool("dry-run", false, "plan only: read the DB, mint no tokens, create no links")
 	envPath := flag.String("env", "", "path to a .env file (default: .env next to the binary, then ./.env)")
+	once := flag.Bool("once", false, "do one run and exit instead of starting the service (implied by any run flag below)")
 	// Kept so an old cron line passing --eligibility still runs; eligibility is the only mode.
 	flag.Bool("eligibility", true, "no-op: eligibility is the only mode")
 	refreshASINs := flag.Bool("refresh-asins", true, "eligibility: compute and store this week's eligible ASINs if the week is not stored yet")
@@ -89,55 +94,118 @@ func run() int {
 		logf("ERROR", "load env file: %v", err)
 		return 2
 	}
-	cfg, err := loadConfig()
-	if err != nil {
-		logf("ERROR", "config: %v", err)
-		return 2
-	}
-	week, err := parseAsOf(*asOf, time.Now())
-	if err != nil {
-		logf("ERROR", "%v", err)
-		return 2
-	}
-	// A refresh-only eligibility run makes no API call, so it does not need a valid token.
-	if *createLinks {
-		if err := checkAdminToken(cfg.AdminAPIToken); err != nil {
-			logf("ERROR", "%v", err)
-			return 2
-		}
-	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// Like vx-3-report, the binary is a server by default. A one-off run is --once,
+	// or any run flag given explicitly (so `./vx-link-gen --dry-run` still just runs).
+	if !*once && !runFlagSet(flag.CommandLine) {
+		if err := serve(ctx); err != nil {
+			logf("ERROR", "serve: %v", err)
+			return 2
+		}
+		return 0
+	}
+	res := runOnce(ctx, fmt.Sprintf("cli-%d", time.Now().Unix()), runOpts{
+		DryRun: *dryRun, RefreshASINs: *refreshASINs, RefreshAffiliates: *refreshAffiliates,
+		CreateLinks: *createLinks, Recompute: *recompute, AsOf: *asOf,
+	})
+	return res.Code
+}
+
+// runFlags are the flags that only make sense for one run; setting any of them
+// explicitly selects a one-off run.
+var runFlags = map[string]bool{
+	"dry-run": true, "refresh-asins": true, "refresh-affiliates": true,
+	"create-links": true, "recompute": true, "as-of": true, "eligibility": true,
+}
+
+func runFlagSet(fs *flag.FlagSet) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) {
+		if runFlags[f.Name] {
+			set = true
+		}
+	})
+	return set
+}
+
+// runOpts are the per-run switches, shared by the CLI flags and POST /run.
+type runOpts struct {
+	DryRun            bool   `json:"dry_run"`
+	RefreshASINs      bool   `json:"refresh_asins"`
+	RefreshAffiliates bool   `json:"refresh_affiliates"`
+	CreateLinks       bool   `json:"create_links"`
+	Recompute         bool   `json:"recompute"`
+	AsOf              string `json:"as_of"`
+}
+
+// defaultRunOpts are the CLI flag defaults.
+func defaultRunOpts() runOpts {
+	return runOpts{RefreshASINs: true, RefreshAffiliates: true, CreateLinks: true}
+}
+
+// runResult is how one run ended. Code is the CLI exit code: 0 ok, 1 some links
+// failed or did not run, 2 config/DB/admin-token/proxy-login-route error.
+type runResult struct {
+	Code   int     `json:"exit_code"`
+	Error  string  `json:"error,omitempty"`
+	Totals *totals `json:"totals,omitempty"`
+}
+
+func failRun(format string, args ...any) runResult {
+	msg := fmt.Sprintf(format, args...)
+	logf("ERROR", "%s", msg)
+	return runResult{Code: 2, Error: msg}
+}
+
+// runOnce does one full run: eligibility, planning, link creation. ctx
+// cancellation stops it the way Ctrl-C does (in-flight work stops, progress is
+// written so the next run resumes).
+func runOnce(ctx context.Context, runID string, o runOpts) runResult {
+	cfg, err := loadConfig()
+	if err != nil {
+		return failRun("config: %v", err)
+	}
+	week, err := parseAsOf(o.AsOf, time.Now())
+	if err != nil {
+		return failRun("%v", err)
+	}
+	// A refresh-only eligibility run makes no API call, so it does not need a valid token.
+	if o.CreateLinks {
+		if err := checkAdminToken(cfg.AdminAPIToken); err != nil {
+			return failRun("%v", err)
+		}
+	}
+
 	start := time.Now()
 	runDate := start.UTC().Format("20060102") // stamped on every link name this run creates
-	logf("INFO", "start per_pair=%d link_date=%s geo=%s sub_id=%q multiplier=%g dry_run=%v",
-		cfg.LinkCount, runDate, cfg.GeoID, cfg.SubID, cfg.RateMultiplier, *dryRun)
+	logf("INFO", "start run_id=%s per_pair=%d link_date=%s geo=%s sub_id=%q multiplier=%g night_multiplier=%g night=%s-%s_IST dry_run=%v",
+		runID, cfg.LinkCount, runDate, cfg.GeoID, cfg.SubID, cfg.RateMultiplier, cfg.NightMultiplier,
+		clockString(cfg.NightStart), clockString(cfg.NightEnd), o.DryRun)
 
 	db, err := openDB(cfg)
 	if err != nil {
-		logf("ERROR", "%v", err)
-		return 2
+		return failRun("%v", err)
 	}
 	defer db.Close()
 
 	elig, err := runEligibility(ctx, cfg, db, eligibilityOpts{
-		RefreshASINs: *refreshASINs, RefreshAffiliates: *refreshAffiliates, Recompute: *recompute,
-		CreateLinks: *createLinks, DryRun: *dryRun, WeekStart: week,
+		RefreshASINs: o.RefreshASINs, RefreshAffiliates: o.RefreshAffiliates, Recompute: o.Recompute,
+		CreateLinks: o.CreateLinks, DryRun: o.DryRun, WeekStart: week,
 	})
-	keys := elig.Keys
 	if err != nil {
-		logf("ERROR", "eligibility: %v", err)
-		return 2
+		return failRun("eligibility: %v", err)
 	}
-	if !*createLinks {
-		logf("INFO", "done create_links=false dur=%s", time.Since(start).Round(time.Millisecond))
-		return 0
+	keys := elig.Keys
+	if !o.CreateLinks {
+		logf("INFO", "done run_id=%s create_links=false dur=%s", runID, time.Since(start).Round(time.Millisecond))
+		return runResult{}
 	}
 	if len(keys) == 0 {
-		logf("INFO", "nothing to create: no eligible pairs left done=%d dur=%s", elig.Done, time.Since(start).Round(time.Millisecond))
-		return 0
+		logf("INFO", "done run_id=%s nothing to create: no eligible pairs left done=%d dur=%s", runID, elig.Done, time.Since(start).Round(time.Millisecond))
+		return runResult{Totals: &totals{DonePairs: elig.Done}}
 	}
 
 	// Planning only reads, so a dropped connection is retried as a whole.
@@ -148,8 +216,7 @@ func run() int {
 		return e
 	})
 	if err != nil {
-		logf("ERROR", "plan: %v", err)
-		return 2
+		return failRun("plan: %v", err)
 	}
 	for _, p := range pairs {
 		if p.Skip != "" {
@@ -160,10 +227,12 @@ func run() int {
 			p.Affiliate, p.ASIN, p.Campaign.CampaignID, p.Campaign.Source, p.Interval, p.Wanted, p.Existing, len(p.todo))
 	}
 
-	if *dryRun {
-		printSummary(pairs, start)
+	if o.DryRun {
+		t := printSummary(pairs, start)
+		t.DonePairs = elig.Done
 		reportFailures(cfg.FailuresDir, pairs, start)
-		return 0
+		logf("INFO", "done run_id=%s dry_run=true", runID)
+		return runResult{Totals: &t}
 	}
 
 	// Progress goes to the eligibility table through a writable connection. It is
@@ -180,16 +249,19 @@ func run() int {
 
 	fatal := execute(ctx, cfg, db, pairs, users, onFinish)
 	prog.finishAll(pairs)
-	failed := printSummary(pairs, start)
+	t := printSummary(pairs, start)
+	t.DonePairs = elig.Done
 	reportFailures(cfg.FailuresDir, pairs, start)
+	res := runResult{Totals: &t}
 	switch {
 	case fatal != nil:
+		res.Code, res.Error = 2, "run stopped: "+fatal.Error()
 		logf("ERROR", "run stopped: %v", fatal)
-		return 2
-	case failed:
-		return 1
+	case t.Failed > 0 || t.NotRun > 0:
+		res.Code = 1
 	}
-	return 0
+	logf("INFO", "done run_id=%s exit_code=%d", runID, res.Code)
+	return res
 }
 
 func checkAdminToken(token string) error {
@@ -486,9 +558,9 @@ type linkCreator func(ctx context.Context, pc *pacer, p *pair, name string) (lin
 // Other sources run in their own goroutines and are never affected.
 func runSource(ctx context.Context, src string, list []*pair, maxConsecFail int, create linkCreator,
 	setFatal func(error), onCreated func(*pair, string), onFinished func(*pair)) {
-	pc := newPacer(list[0].Interval)
+	pc := newSchedPacer(src, list[0].Interval)
 	t0 := time.Now()
-	logf("INFO", "source=%s start pairs=%d interval=%s", src, len(list), pc.interval)
+	logf("INFO", "source=%s start pairs=%d interval=%s", src, len(list), pc.sched)
 	done := 0
 
 	// The link in flight when a panic hits is put back so it is counted as not run.
@@ -621,13 +693,25 @@ func handleResult(p *pair, name string, out linkOutcome, err error, setFatal fun
 	}
 }
 
-// printSummary logs one line per pair plus a total; it reports whether anything failed.
-func printSummary(pairs []*pair, start time.Time) bool {
-	var t pair
-	skipped := 0
+// totals are a run's link counts, for the log and GET /status.
+type totals struct {
+	Pairs     int `json:"pairs"`
+	Skipped   int `json:"skipped"`
+	Wanted    int `json:"wanted"`
+	Existing  int `json:"existing"`
+	Created   int `json:"created"`
+	Dup       int `json:"dup"`
+	Failed    int `json:"failed"`
+	NotRun    int `json:"not_run"`
+	DonePairs int `json:"done_pairs"` // pairs an earlier run finished, skipped this run
+}
+
+// printSummary logs one line per pair plus a total, and returns the totals.
+func printSummary(pairs []*pair, start time.Time) totals {
+	t := totals{Pairs: len(pairs)}
 	for _, p := range pairs {
 		if p.Skip != "" {
-			skipped++
+			t.Skipped++
 			continue
 		}
 		logf("INFO", "result affiliate=%s asin=%s source=%s wanted=%d existing=%d created=%d dup=%d failed=%d not_run=%d",
@@ -644,6 +728,6 @@ func printSummary(pairs []*pair, start time.Time) bool {
 		level = "WARN"
 	}
 	logf(level, "total pairs=%d skipped=%d wanted=%d existing=%d created=%d dup=%d failed=%d not_run=%d dur=%s",
-		len(pairs), skipped, t.Wanted, t.Existing, t.Created, t.Dup, t.Failed, t.NotRun, time.Since(start).Round(time.Millisecond))
-	return t.Failed > 0 || t.NotRun > 0
+		t.Pairs, t.Skipped, t.Wanted, t.Existing, t.Created, t.Dup, t.Failed, t.NotRun, time.Since(start).Round(time.Millisecond))
+	return t
 }

@@ -1,5 +1,7 @@
 .env
 vx-link-gen
+vx-link-gen.new
+vx-link-gen.bak.*
 vx3linkgen
 *.log
 failed_*.csv

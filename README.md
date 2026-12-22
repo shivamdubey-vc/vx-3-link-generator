@@ -1,7 +1,7 @@
 # vx-3-link-generator
 
 Creates `LINK_COUNT` links (default 288) for **every eligible (affiliate, ASIN) pair** (the weekly rule under
-"Eligibility") through vx-3-backend's own API. It is meant to run from cron, once a week.
+"Eligibility") through vx-3-backend's own API. It runs as a service, and cron starts the weekly run with a URL (see "Service").
 
 ## How it works
 1. **Plan (DB, read-only).** The tool reads the following, with the same rules the backend applies:
@@ -28,18 +28,20 @@ Each link is named `<affiliate>_<asin>_L<nnn>_<YYYYMMDD>`, e.g. `AFF125984_B0006
 3. **Create.** `POST /generate-link?geo_id=<GEO>` runs as that affiliate with `link_type: "system"`.
    The backend makes the vendor call, computes the payout chain and writes `link` + `campaign_payout_summary`.
 4. **Pacing.** Each source runs in its own goroutine. It is paced `RATE_MULTIPLIER` (default 5) times slower
-   than the backend's own limiter (backend 1000 ms → here 5000 ms between two calls):
+   than the backend's own limiter (backend 1000 ms → here 5000 ms between two calls). In the IST night window
+   `NIGHT_START`..`NIGHT_END` (default 23:00–07:00) it is `NIGHT_RATE_MULTIPLIER` (default 2) times slower instead.
+   The pause is chosen on every call, so a long run switches pace on its own (one `interval_switch` log line per switch):
 
-   | source | backend | here (×5) |
-   |---|---|---|
-   | levanta | 12/s | 417 ms |
-   | archer, partnerboost | 5/s | 1 s |
-   | wayward, maverickx | 3/s | 1.67 s |
-   | artemis | 0.3/s | 16.7 s |
-   | impact | 0.25/s | 20 s |
-   | direct | not limited | `DIRECT_INTERVAL_MS` (1 s) |
+   | source | backend | day (×5) | IST night (×2) |
+   |---|---|---|---|
+   | levanta | 12/s | 417 ms | 167 ms |
+   | archer, partnerboost | 5/s | 1 s | 400 ms |
+   | wayward, maverickx | 3/s | 1.67 s | 667 ms |
+   | artemis | 0.3/s | 16.7 s | 6.67 s |
+   | impact | 0.25/s | 20 s | 8 s |
+   | direct | not limited | `DIRECT_INTERVAL_MS` (1 s) | same |
 
-   Override any source with `<SOURCE>_INTERVAL_MS`. Retries wait on the same pacer.
+   Override any source with `<SOURCE>_INTERVAL_MS` (day and night). Retries wait on the same pacer.
 
 Outcomes per call:
 
@@ -183,17 +185,75 @@ GOOS=linux GOARCH=amd64 go build -o vx-link-gen .   # for the server
 
 ## Run
 ```bash
-./vx-link-gen --dry-run                   # see the pairs and the links, change nothing
-./vx-link-gen --create-links=false        # refresh both eligibility tables only
-LINK_COUNT=2 ./vx-link-gen                # small first link run
-./vx-link-gen --env=/opt/vx-link-gen/.env
+./vx-link-gen --dry-run                   # one dry run: see the pairs and the links, change nothing
+./vx-link-gen --create-links=false        # one run that refreshes both eligibility tables only
+LINK_COUNT=2 ./vx-link-gen --once         # one small link run
+./vx-link-gen                             # the service (see "Service")
 ```
 
 `--eligibility` is still accepted (old cron lines keep working) but does nothing: eligibility is the only mode.
 
-Cron, every Monday 03:00 UTC (`flock` keeps two runs from overlapping):
+The weekly run is started by cron through the service (next section), not by running the binary from cron.
+
+## Service (the default)
+Like vx-3-report, `./vx-link-gen` with no run flag is a service: a Gin HTTP server on `LINKGEN_ADDR` (default
+`127.0.0.1:8095`, localhost only). It does one run at a time, in the background, with the same code as a one-off
+run. A one-off run is `--once`, or any run flag (`--dry-run`, `--create-links`, `--refresh-*`, `--recompute`,
+`--as-of`), which implies it: `./vx-link-gen --dry-run` still just does one dry run and exits.
+
+| endpoint | key | what it does |
+|---|---|---|
+| `GET /api/v1/health` | no | `200 {"status":"healthy"}` |
+| `POST /api/v1/links/run` | yes | starts a run: `202 {"status":"started","run_id":"linkgen-<unix>"}`; `409 {"status":"running"}` while one runs |
+| `GET /api/v1/links/status` | yes | the running or last run: `run_id`, `state` (`running`/`done`/`failed`/`stopped`), `opts`, times, `result` (`exit_code`, `error`, `totals`) |
+| `POST /api/v1/links/stop` | yes | cancels the running run (`202`), `409` when idle; progress is written, so the next run resumes |
+
+- **Key:** send `X-Link-Cron-Key: <LINKGEN_CRON_KEY>`. A missing or wrong key gets `401`. The service refuses
+  to start without `LINKGEN_CRON_KEY`. The key is never logged.
+- **Options:** `POST /api/v1/links/run` takes the CLI switches as query params or a JSON body (the query wins), with the CLI
+  defaults: `dry_run`, `refresh_asins`, `refresh_affiliates`, `create_links`, `recompute` (true/false) and
+  `as_of` (`YYYY-MM-DD`). An unknown field or a bad value gets `400`.
+- `exit_code` means the same as the CLI's. `state` is `done` for 0 and 1 (check `totals.failed`/`not_run`),
+  `failed` for 2 (config, DB, admin token, proxy-login route), and `stopped` after `/stop` or a service stop.
+- Config is read at the start of each run, so a config error fails that run without stopping the service.
+  `.env` itself is loaded once at start: restart the service after editing it.
+- A service stop (SIGTERM) cancels the running run, waits for it to write its progress, then exits. Nothing
+  restarts it automatically; the next run request resumes it.
+
+Cron goes through [`deploy/vx-3-link-generator-run`](deploy/vx-3-link-generator-run), installed as
+`/usr/local/bin/vx-3-link-generator-run` (like `vx-3-report-sync` for vx-report). It reads `LINKGEN_CRON_KEY` and
+`LINKGEN_ADDR` from the service's `.env`, so there is no second copy of the key, and the key never appears in
+`ps`, the crontab or the log.
+
+```bash
+vx-3-link-generator-run            # start the weekly run
+vx-3-link-generator-run dry        # dry run: plan only, creates nothing
+vx-3-link-generator-run status     # the current or last run
+vx-3-link-generator-run stop       # stop the running run (the next run resumes it)
 ```
-0 3 * * 1 cd /opt/vx-link-gen && flock -n /tmp/vxlinks.lock ./vx-link-gen >> links.log 2>&1
+Each call prints one line: `<UTC time> <action> http=<code> <response>`. Exit `0` on 2xx and on 409 (a run is
+already in flight, or nothing to stop), `1` on any other HTTP status, `2` when the service or `.env` is unreachable.
+
+Cron (`ubuntu` crontab, `crontab -e`), every Monday 03:00. The host clock decides the zone: check with
+`timedatectl`, and if it is not UTC, shift the hour.
 ```
+0 3 * * 1 /usr/local/bin/vx-3-link-generator-run >> /home/ubuntu/vx-dev/vx-3-link-generator/cron.log 2>&1
+```
+
+### Dev host deploy (`134.195.138.82`)
+Layout as for the other apps there: `/home/ubuntu/vx-dev/vx-3-link-generator`, user `ubuntu`, config only in its
+`.env` (mode `600`), unit [`deploy/vx-3-link-generator.service`](deploy/vx-3-link-generator.service). The binary
+is gitignored and built on the host, so an update is pull, build, `mv`, restart.
+
+```bash
+cd /home/ubuntu/vx-dev/vx-3-link-generator
+git pull
+/usr/local/go/bin/go build -o vx-link-gen.new .
+cp -p vx-link-gen vx-link-gen.bak.$(date -u +%Y%m%d-%H%M)    # rollback copy
+mv -f vx-link-gen.new vx-link-gen                             # mv, never cp (text file busy)
+sudo systemctl restart vx-3-link-generator
+journalctl -u vx-3-link-generator -n 20
+```
+Rollback: `mv -f vx-link-gen.bak.<stamp> vx-link-gen && sudo systemctl restart vx-3-link-generator`.
 
 The log never prints tokens or passwords. Only the admin token's expiry date is logged, and it WARNs under 15 days left.

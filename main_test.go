@@ -45,10 +45,10 @@ func TestIntervalOverride(t *testing.T) {
 	t.Setenv("LEVANTA_INTERVAL_MS", "2500")
 	t.Setenv("DIRECT_INTERVAL_MS", "") // direct never reads <SOURCE>_INTERVAL_MS
 	cfg := &Config{RateMultiplier: 5, DirectInterval: 700 * time.Millisecond}
-	if got, _ := cfg.intervalFor("levanta"); got != 2500*time.Millisecond {
+	if got, _ := cfg.intervalFor("levanta"); got != constSched(2500*time.Millisecond) {
 		t.Errorf("levanta override: got %v", got)
 	}
-	if got, _ := cfg.intervalFor("direct"); got != 700*time.Millisecond {
+	if got, _ := cfg.intervalFor("direct"); got.Day != 700*time.Millisecond || got.Night != 700*time.Millisecond {
 		t.Errorf("direct: got %v", got)
 	}
 	t.Setenv("ARCHER_INTERVAL_MS", "abc")

@@ -1,0 +1,37 @@
+# systemd unit for the dev host (Dev-Int-Velocityx3-0). Install:
+#   sudo cp deploy/vx-3-link-generator.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now vx-3-link-generator
+# Config comes only from the app's own .env (no Environment= lines, like vx-report here).
+# Runs are started by cron with POST http://127.0.0.1:8095/api/v1/links/run (see README "Service").
+
+[Unit]
+Description=VX-3 link generator service (weekly eligible affiliate x ASIN links)
+Documentation=https://github.com/shivamdubey-vc/vx-3-link-generator
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/vx-dev/vx-3-link-generator
+ExecStart=/home/ubuntu/vx-dev/vx-3-link-generator/vx-link-gen
+Restart=always
+RestartSec=10
+# A stop cancels the running run; give in-flight calls and the progress writes time.
+TimeoutStopSec=120
+KillSignal=SIGTERM
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+# failed_<timestamp>.csv files are written here (FAILURES_DIR defaults to the working dir).
+ReadWritePaths=/home/ubuntu/vx-dev/vx-3-link-generator
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=vx-3-link-generator
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

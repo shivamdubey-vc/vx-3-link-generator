@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Starts a vx-3-link-generator run through the local service (POST /api/v1/links/run).
+# Installed as /usr/local/bin/vx-3-link-generator-run and called from the ubuntu crontab,
+# like /usr/local/bin/vx-3-report-sync for vx-report.
+#
+#   vx-3-link-generator-run            # the weekly run
+#   vx-3-link-generator-run dry        # dry run: plan only, creates nothing
+#   vx-3-link-generator-run status     # the current or last run
+#   vx-3-link-generator-run stop       # stop the running run (it resumes on the next run)
+#
+# The key and the address come from the service's own .env, so there is one copy of each.
+set -euo pipefail
+
+APP_DIR="${LINKGEN_APP_DIR:-/home/ubuntu/vx-dev/vx-3-link-generator}"
+ENV_FILE="$APP_DIR/.env"
+
+envval() { grep -E "^$1=" "$ENV_FILE" | tail -n1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//'; }
+
+[ -r "$ENV_FILE" ] || { echo "$(date -u +%FT%TZ) ERROR cannot read $ENV_FILE" >&2; exit 2; }
+KEY="$(envval LINKGEN_CRON_KEY)"
+ADDR="$(envval LINKGEN_ADDR)"
+ADDR="${ADDR:-127.0.0.1:8095}"
+ADDR="${ADDR/0.0.0.0/127.0.0.1}"
+[ -n "$KEY" ] || { echo "$(date -u +%FT%TZ) ERROR LINKGEN_CRON_KEY is empty in $ENV_FILE" >&2; exit 2; }
+
+BASE="http://$ADDR/api/v1/links"
+case "${1:-run}" in
+  run)    METHOD=POST; URL="$BASE/run" ;;
+  dry)    METHOD=POST; URL="$BASE/run?dry_run=true" ;;
+  status) METHOD=GET;  URL="$BASE/status" ;;
+  stop)   METHOD=POST; URL="$BASE/stop" ;;
+  *) echo "usage: $0 [run|dry|status|stop]" >&2; exit 2 ;;
+esac
+
+# The header is passed through a file descriptor, so the key never shows in `ps` or the log.
+OUT="$(curl -sS -m 30 -X "$METHOD" -H @<(printf 'X-Link-Cron-Key: %s\n' "$KEY") -w '\n%{http_code}' "$URL")" || {
+  echo "$(date -u +%FT%TZ) ERROR ${1:-run}: service not reachable at $URL" >&2; exit 2; }
+CODE="${OUT##*$'\n'}"
+BODY="${OUT%$'\n'*}"
+echo "$(date -u +%FT%TZ) ${1:-run} http=$CODE $BODY"
+case "$CODE" in
+  2??) exit 0 ;;
+  409) exit 0 ;;   # a run is already in flight (run) or nothing to stop (stop): not an error
+  *)   exit 1 ;;
+esac
