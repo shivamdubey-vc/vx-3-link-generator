@@ -22,6 +22,7 @@ type fakeBackend struct {
 	loginStatus map[string]int
 	linkStatus  func(asin, name string, attempt int) int
 	linkBody    func(asin string) string // optional response body for /generate-link
+	seq         []string                 // "login:<user_id>" / "link:<affiliate>|<asin>", in arrival order
 }
 
 func newFakeBackend(t *testing.T, fb *fakeBackend) *httptest.Server {
@@ -37,6 +38,7 @@ func newFakeBackend(t *testing.T, fb *fakeBackend) *httptest.Server {
 			json.NewDecoder(r.Body).Decode(&body)
 			uid := body["target_user_id"]
 			fb.logins[uid]++
+			fb.seq = append(fb.seq, "login:"+uid)
 			if st, ok := fb.loginStatus[uid]; ok {
 				w.WriteHeader(st)
 				return
@@ -47,6 +49,7 @@ func newFakeBackend(t *testing.T, fb *fakeBackend) *httptest.Server {
 			json.NewDecoder(r.Body).Decode(&req)
 			key := req.ASIN + "|" + req.LinkName
 			fb.linkCalls[key]++
+			fb.seq = append(fb.seq, "link:"+req.AffiliateID+"|"+req.ASIN)
 			st := http.StatusOK
 			if fb.linkStatus != nil {
 				st = fb.linkStatus(req.ASIN, req.LinkName, fb.linkCalls[key])
@@ -314,7 +317,7 @@ func TestPanickingSourceDoesNotStopOthers(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			runSource(context.Background(), p.Campaign.Source, []*pair{p}, 10, create, func(error) {}, nil, nil)
+			runSource(context.Background(), p.Campaign.Source, []*pair{p}, 10, create, func(error) {}, nil, nil, nil)
 		}()
 	}
 	wg.Wait()

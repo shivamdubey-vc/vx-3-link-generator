@@ -14,7 +14,11 @@
 // Each source (levanta, archer, …) is paced RATE_MULTIPLIER (default 5) times
 // slower than vx-3-backend's own limiter, and NIGHT_RATE_MULTIPLIER (default 2)
 // times slower during the IST night window NIGHT_START..NIGHT_END (default
-// 23:00-07:00); the pace is re-chosen on every call. Sources run in parallel.
+// 23:00-07:00); the pace is re-chosen on every call. Sources run in parallel,
+// each at its own pace, and every source works through the SAME affiliate order
+// (fewest remaining links first), one pair at a time: affiliates finish one by
+// one, and an affiliate's proxy token is minted just before its first link and
+// dropped once its last source is done with it.
 //
 // Usage (one run, then exit):
 //
@@ -485,10 +489,18 @@ func execute(ctx context.Context, cfg *Config, db *DB, pairs []*pair, users map[
 		return nil
 	}
 
+	// Every source works through the same affiliate order, one pair at a time,
+	// so affiliates finish one by one while each source keeps its own pace.
+	rank := affiliateRank(bySource)
+	for _, list := range bySource {
+		sortByAffiliate(list, rank)
+	}
+
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	api := newAPIClient(cfg)
 	ts := newTokenStore(api, users)
+	tracker := newAffTracker(bySource, ts.forget)
 
 	var (
 		fatalMu sync.Mutex
@@ -537,7 +549,7 @@ func execute(ctx context.Context, cfg *Config, db *DB, pairs []*pair, users map[
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			runSource(runCtx, src, list, cfg.SourceMaxConsecutiveFailures, create, setFatal, checkLinkType, onFinished)
+			runSource(runCtx, src, list, cfg.SourceMaxConsecutiveFailures, create, setFatal, checkLinkType, onFinished, tracker)
 		}()
 	}
 	wg.Wait()
@@ -547,21 +559,39 @@ func execute(ctx context.Context, cfg *Config, db *DB, pairs []*pair, users map[
 // linkCreator makes one link for a pair, waiting on the source's pacer first.
 type linkCreator func(ctx context.Context, pc *pacer, p *pair, name string) (linkOutcome, error)
 
-// runSource creates every planned link of one source, round-robin across its
-// pairs so no (affiliate, asin) waits for another to finish. Failures stay local:
+// runSource creates every planned link of one source, one pair at a time, in
+// list order (execute sorts it by affiliate rank), so each affiliate's links in
+// this source are all made before the next affiliate starts. Failures stay local:
 //   - an affiliate that cannot be logged in drops only its own pairs;
 //   - a 400/403/404 drops only that (affiliate, asin) pair;
 //   - a link that still fails after its retries counts toward maxConsecFail: that
 //     many in a row (0 disables) stops THIS source, its remaining links are not_run;
 //   - a panic stops THIS source the same way.
 //
-// Other sources run in their own goroutines and are never affected.
+// Other sources run in their own goroutines and are never affected. tr (may be
+// nil) is told when this source has finished each affiliate, including every
+// affiliate it never reached because it stopped.
 func runSource(ctx context.Context, src string, list []*pair, maxConsecFail int, create linkCreator,
-	setFatal func(error), onCreated func(*pair, string), onFinished func(*pair)) {
+	setFatal func(error), onCreated func(*pair, string), onFinished func(*pair), tr *affTracker) {
 	pc := newSchedPacer(src, list[0].Interval)
 	t0 := time.Now()
 	logf("INFO", "source=%s start pairs=%d interval=%s", src, len(list), pc.sched)
 	done := 0
+
+	// Registered first so it runs last, after the panic handler below has
+	// marked the remaining links not run.
+	released := map[string]bool{}
+	release := func(aff string) {
+		if !released[aff] {
+			released[aff] = true
+			tr.release(aff)
+		}
+	}
+	defer func() {
+		for _, p := range list {
+			release(p.Affiliate)
+		}
+	}()
 
 	// The link in flight when a panic hits is put back so it is counted as not run.
 	var cur *pair
@@ -581,12 +611,10 @@ func runSource(ctx context.Context, src string, list []*pair, maxConsecFail int,
 	}()
 
 	consec := 0
-	for active := list; len(active) > 0; {
-		var next []*pair
-		for _, p := range active {
-			if p.dead || len(p.todo) == 0 {
-				continue
-			}
+	for i, p := range list {
+		tr.begin(p.Affiliate)
+		stopped := false
+		for !p.dead && len(p.todo) > 0 {
 			name := p.todo[0]
 			p.todo = p.todo[1:]
 			cur, curName = p, name
@@ -595,6 +623,7 @@ func runSource(ctx context.Context, src string, list []*pair, maxConsecFail int,
 			cur = nil
 			switch kind {
 			case resultStop:
+				stopped = true
 				continue
 			case resultCreated:
 				consec = 0
@@ -624,15 +653,127 @@ func runSource(ctx context.Context, src string, list []*pair, maxConsecFail int,
 			if done%50 == 0 {
 				logf("INFO", "source=%s progress done=%d", src, done)
 			}
-			if !p.dead && len(p.todo) > 0 {
-				next = append(next, p)
-			} else if onFinished != nil {
-				onFinished(p)
-			}
 		}
-		active = next
+		if !stopped && onFinished != nil {
+			onFinished(p)
+		}
+		if i == len(list)-1 || list[i+1].Affiliate != p.Affiliate {
+			release(p.Affiliate)
+		}
 	}
 	logf("INFO", "source=%s done calls=%d dur=%s", src, done, time.Since(t0).Round(time.Millisecond))
+}
+
+// affiliateRank orders affiliates by their remaining links over all sources,
+// fewest first, ties by affiliate ID: small affiliates finish early, and the
+// order is the same on a resume.
+func affiliateRank(bySource map[string][]*pair) map[string]int {
+	work := map[string]int{}
+	for _, list := range bySource {
+		for _, p := range list {
+			work[p.Affiliate] += len(p.todo)
+		}
+	}
+	affs := make([]string, 0, len(work))
+	for a := range work {
+		affs = append(affs, a)
+	}
+	sort.Slice(affs, func(i, j int) bool {
+		if work[affs[i]] != work[affs[j]] {
+			return work[affs[i]] < work[affs[j]]
+		}
+		return affs[i] < affs[j]
+	})
+	rank := make(map[string]int, len(affs))
+	for i, a := range affs {
+		rank[a] = i
+	}
+	return rank
+}
+
+// sortByAffiliate sorts one source's pairs by affiliate rank, then ASIN, so the
+// affiliate's pairs sit together.
+func sortByAffiliate(list []*pair, rank map[string]int) {
+	sort.SliceStable(list, func(i, j int) bool {
+		ri, rj := rank[list[i].Affiliate], rank[list[j].Affiliate]
+		if ri != rj {
+			return ri < rj
+		}
+		return list[i].ASIN < list[j].ASIN
+	})
+}
+
+// affTracker knows how many sources still have work for each affiliate. When
+// the last one finishes it, the affiliate's token is dropped and one summary
+// line is logged. A nil tracker does nothing.
+type affTracker struct {
+	mu        sync.Mutex
+	remaining map[string]int
+	pairs     map[string][]*pair
+	started   map[string]time.Time
+	forget    func(affiliate string)
+}
+
+func newAffTracker(bySource map[string][]*pair, forget func(string)) *affTracker {
+	t := &affTracker{remaining: map[string]int{}, pairs: map[string][]*pair{},
+		started: map[string]time.Time{}, forget: forget}
+	for _, list := range bySource {
+		seen := map[string]bool{}
+		for _, p := range list {
+			t.pairs[p.Affiliate] = append(t.pairs[p.Affiliate], p)
+			if !seen[p.Affiliate] {
+				seen[p.Affiliate] = true
+				t.remaining[p.Affiliate]++
+			}
+		}
+	}
+	return t
+}
+
+// begin notes when the first source reached the affiliate.
+func (t *affTracker) begin(aff string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if _, ok := t.started[aff]; !ok {
+		t.started[aff] = time.Now()
+		logf("INFO", "affiliate=%s start sources=%d", aff, t.remaining[aff])
+	}
+}
+
+// release is called once per (source, affiliate) when that source is finished
+// with the affiliate.
+func (t *affTracker) release(aff string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.remaining[aff] <= 0 {
+		return
+	}
+	t.remaining[aff]--
+	if t.remaining[aff] > 0 {
+		return
+	}
+	if t.forget != nil {
+		t.forget(aff)
+	}
+	var created, dup, failed, notRun int
+	for _, p := range t.pairs[aff] {
+		created += p.Created
+		dup += p.Dup
+		failed += p.Failed
+		notRun += p.NotRun + len(p.todo)
+	}
+	dur := time.Duration(0)
+	if s, ok := t.started[aff]; ok {
+		dur = time.Since(s).Round(time.Millisecond)
+	}
+	logf("INFO", "affiliate=%s done pairs=%d created=%d dup=%d failed=%d not_run=%d dur=%s",
+		aff, len(t.pairs[aff]), created, dup, failed, notRun, dur)
 }
 
 // stopSource marks every remaining link of the source's live pairs as not run,

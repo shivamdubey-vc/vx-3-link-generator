@@ -243,8 +243,9 @@ const (
 	outcomeDuplicate
 )
 
-// tokenStore holds one proxy token per affiliate, minted on first use and
-// re-minted once when the backend answers 401 (an expired 8h session).
+// tokenStore holds one proxy token per affiliate, minted on first use (just
+// before the affiliate's first link), re-minted once when the backend answers
+// 401 (an expired 8h session), and dropped by forget when the affiliate is done.
 type tokenStore struct {
 	api     *APIClient
 	mu      sync.Mutex
@@ -293,6 +294,20 @@ func (ts *tokenStore) get(ctx context.Context, affiliate string, refresh bool, s
 	logf("INFO", "proxy token minted affiliate=%s", affiliate)
 	e.token = tok
 	return tok, nil
+}
+
+// forget drops the affiliate's token once all its links have run. A cached
+// failure is kept, so a refused affiliate is still tried only once per run.
+func (ts *tokenStore) forget(affiliate string) {
+	ts.mu.Lock()
+	e := ts.entries[affiliate]
+	ts.mu.Unlock()
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.token = ""
+	e.mu.Unlock()
 }
 
 // createLink calls POST /generate-link as the affiliate. Each attempt first

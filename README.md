@@ -25,6 +25,8 @@ Each link is named `<affiliate>_<asin>_L<nnn>_<YYYYMMDD>`, e.g. `AFF125984_B0006
   Old-format names (`<prefix>_001`, from before this convention) do not count as slots.
 2. **Auth.** One long-lived admin token (`ADMIN_API_TOKEN`) mints an 8-hour token for each affiliate with
    `POST /proxy-login` ("login as affiliate"). This does not log the affiliate out of their own session.
+   The token is minted just before the affiliate's first link and dropped once its last source is done with it,
+   so only the affiliates in progress hold a token.
 3. **Create.** `POST /generate-link?geo_id=<GEO>` runs as that affiliate with `link_type: "system"`.
    The backend makes the vendor call, computes the payout chain and writes `link` + `campaign_payout_summary`.
 4. **Pacing.** Each source runs in its own goroutine. It is paced `RATE_MULTIPLIER` (default 5) times slower
@@ -42,6 +44,14 @@ Each link is named `<affiliate>_<asin>_L<nnn>_<YYYYMMDD>`, e.g. `AFF125984_B0006
    | direct | not limited | `DIRECT_INTERVAL_MS` (1 s) | same |
 
    Override any source with `<SOURCE>_INTERVAL_MS` (day and night). Retries wait on the same pacer.
+
+   **Run order.** Every source works through the same affiliate order, fewest remaining links first (ties by
+   affiliate ID), and finishes one pair (all its links) before the next. So affiliates complete one by one, while
+   each source keeps its own pace and never waits for another: a fast source (Levanta) runs ahead, a slow one
+   (ArtemisAds) follows, and an affiliate is complete when its slowest source has reached and finished it. The log
+   shows `affiliate=X start sources=N` when the first source reaches it and
+   `affiliate=X done pairs= created= dup= failed= not_run= dur=` when the last one is done. The order is the same
+   on a resume.
 
 Outcomes per call:
 
@@ -144,6 +154,11 @@ Each run does three steps, each with its own flag (all default `true`):
 One-time setup: run [`sql/eligibility_tables.sql`](sql/eligibility_tables.sql) on the backend DB (replace
 `dev_az_` with your prefix). It is re-runnable. Without the tables (or the progress columns) the run stops and
 names the file.
+
+`link_type`: links are sent as `"system"`, which the backend stores only from vx-3-backend commit `01bc8e63` on
+(plus its `sql/add-link-type-check.sql`). An older backend stores `manual`, and the run logs
+`WARN backend stored link_type="manual"`. Links made then are repaired by
+[`sql/fix_link_type_system.sql`](sql/fix_link_type_system.sql) (read-only STEP 0 first; re-runnable).
 
 ### Resume
 The weekly run is long, so a run that dies midway (crash, Ctrl-C, server restart, lost DB connection) is simply
