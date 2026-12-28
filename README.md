@@ -19,8 +19,10 @@ Each link is named `<affiliate>_<asin>_L<nnn>_<YYYYMMDD>`, e.g. `AFF125984_B0006
 - `L001` … `L<LINK_COUNT>` is the link's slot for that (affiliate, ASIN): L001 … L288 by default, padded to 3
   digits (4 once `LINK_COUNT` passes 999).
 - The date is the day the run started, in UTC. One run uses one date, even if it crosses midnight.
-- A slot that already exists for the pair, under **any** date, is not created again. A later run creates only the
-  missing slots, stamped with its own date. So the weekly run never adds a second set of 288 links per pair.
+- **Every week each eligible pair gets a fresh set of `LINK_COUNT` (288) links.** Only links whose name date is
+  on or after the week's Monday count as existing, so a re-run later in the same week creates only the missing
+  slots (stamped with its own date), while links from earlier weeks are ignored. Old and new names differ by the
+  date, so they never collide.
 - The backend stores a name as `<AFF>_API_<name>`; both that form and the bare name are matched.
   Old-format names (`<prefix>_001`, from before this convention) do not count as slots.
 2. **Auth.** One long-lived admin token (`ADMIN_API_TOKEN`) mints an 8-hour token for each affiliate with
@@ -169,8 +171,9 @@ started again with the same command, and it carries on:
   (`SKIP … week already computed, resuming`), so it works on the same pair set even if the report changed in
   between. `--recompute` recomputes the week: pairs that are no longer eligible are deleted, and pairs that still
   are keep their progress.
-- **The link table is the truth.** Planning reads the links that exist and creates only the missing slots, so a
-  restart never makes duplicates, even for a link whose response was lost.
+- **The link table is the truth.** Planning reads the links that exist for this week (name date on or after the
+  week's Monday) and creates only the missing slots, so a restart in the same week never makes duplicates, even
+  for a link whose response was lost.
 - **Each pair's progress is stored** on its `{prefix}eligible_affiliate_asin` row when the pair finishes:
   `status` (`done`, `partial`, `failed`, `skipped`, `not_run`; `pending` until then), the link counts,
   `last_error`, `attempts` and `updated_at`. Pairs left by a stopped source or a cancelled run are written at the

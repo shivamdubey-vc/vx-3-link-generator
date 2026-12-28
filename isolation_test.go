@@ -80,7 +80,7 @@ func testPair(aff, asin, source string, n int) *pair {
 	return &pair{
 		Affiliate: aff, ASIN: asin, Wanted: n,
 		Campaign: campaignPick{CampaignID: 1, Source: source},
-		todo:     missingLinkNames(aff, asin, n, testDate, nil),
+		todo:     missingLinkNames(aff, asin, n, testDate, testDate, nil),
 	}
 }
 

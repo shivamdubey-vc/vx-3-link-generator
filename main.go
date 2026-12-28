@@ -216,7 +216,7 @@ func runOnce(ctx context.Context, runID string, o runOpts) runResult {
 	var pairs []*pair
 	var users map[string]userRow
 	err = withDBRetry(ctx, "plan", func() (e error) {
-		pairs, users, e = planPairs(ctx, cfg, db, keys, runDate)
+		pairs, users, e = planPairs(ctx, cfg, db, keys, runDate, elig.Week.Format("20060102"))
 		return e
 	})
 	if err != nil {
@@ -293,7 +293,9 @@ func checkAdminToken(token string) error {
 // eligible (affiliate, asin) pairs), each either skipped with a reason or
 // carrying its todo names.
 // runDate (YYYYMMDD, UTC) is stamped on the names of the links this run creates.
-func planPairs(ctx context.Context, cfg *Config, db *DB, keys []pairKey, runDate string) ([]*pair, map[string]userRow, error) {
+// weekFrom (YYYYMMDD, the eligibility week's Monday) limits the existing links
+// that count: each week every eligible pair gets its own full set of links.
+func planPairs(ctx context.Context, cfg *Config, db *DB, keys []pairKey, runDate, weekFrom string) ([]*pair, map[string]userRow, error) {
 	affiliates, asinList := uniqueSides(keys)
 	asinTable, err := db.resolveTable(ctx, "asin")
 	if err != nil {
@@ -381,7 +383,7 @@ func planPairs(ctx context.Context, cfg *Config, db *DB, keys []pairKey, runDate
 			p.Skip = "link name " + name + " has characters other than letters, digits, '_' and '-'"
 			continue
 		}
-		p.todo = missingLinkNames(aff, asin, cfg.LinkCount, runDate, existing[aff+"|"+asin])
+		p.todo = missingLinkNames(aff, asin, cfg.LinkCount, runDate, weekFrom, existing[aff+"|"+asin])
 		p.Existing = cfg.LinkCount - len(p.todo)
 	}
 	return pairs, users, nil
@@ -439,18 +441,22 @@ func linkName(affiliate, asin string, slot, count int, date string) string {
 }
 
 // storedSlots returns the slot numbers (1 for L001, …) the pair already has
-// links for, whatever date their name carries, so a re-run on a later day does
-// not create the same slot again. The backend stores a name as
+// links for in this week: links whose name carries a date on or after weekFrom
+// (YYYYMMDD, the week's Monday). A re-run later in the same week does not create
+// a slot again; links from earlier weeks do not count, so every week each
+// eligible pair gets a fresh set. There is no upper bound, so a run for an older
+// week (--as-of) still resumes its own links, which carry today's date.
+// The backend stores a name as
 // "<AFF>_API_<name>" (some paths store it bare); both forms match. Names in any
 // other format (the old <prefix>_001 names) are not counted.
-func storedSlots(affiliate, asin string, stored []string) map[int]bool {
-	re := regexp.MustCompile(`(?i)^` + regexp.QuoteMeta(affiliate) + `_` + regexp.QuoteMeta(asin) + `_L(\d+)_\d{8}$`)
+func storedSlots(affiliate, asin, weekFrom string, stored []string) map[int]bool {
+	re := regexp.MustCompile(`(?i)^` + regexp.QuoteMeta(affiliate) + `_` + regexp.QuoteMeta(asin) + `_L(\d+)_(\d{8})$`)
 	have := map[int]bool{}
 	for _, s := range stored {
 		if i := strings.LastIndex(s, "_API_"); i >= 0 {
 			s = s[i+len("_API_"):]
 		}
-		if m := re.FindStringSubmatch(s); m != nil {
+		if m := re.FindStringSubmatch(s); m != nil && m[2] >= weekFrom {
 			if n, err := strconv.Atoi(m[1]); err == nil {
 				have[n] = true
 			}
@@ -461,8 +467,8 @@ func storedSlots(affiliate, asin string, stored []string) map[int]bool {
 
 // missingLinkNames returns the names of every slot 1..count the pair does not
 // have yet, stamped with date.
-func missingLinkNames(affiliate, asin string, count int, date string, stored []string) []string {
-	have := storedSlots(affiliate, asin, stored)
+func missingLinkNames(affiliate, asin string, count int, date, weekFrom string, stored []string) []string {
+	have := storedSlots(affiliate, asin, weekFrom, stored)
 	var out []string
 	for slot := 1; slot <= count; slot++ {
 		if !have[slot] {

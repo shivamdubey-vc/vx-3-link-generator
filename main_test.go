@@ -107,18 +107,20 @@ func TestLinkNames(t *testing.T) {
 		t.Error("a normal name must pass the backend's name rule")
 	}
 
-	// Slots already stored on ANY date are kept; only missing slots are created,
-	// with today's date. The backend's "<AFF>_API_" prefix and bare names both count;
+	// Slots stored in this week (date >= the week's Monday) are kept; only missing
+	// slots are created, with today's date. Links from earlier weeks do not count. The backend's "<AFF>_API_" prefix and bare names both count;
 	// old-format names and other pairs' names do not.
 	stored := []string{
-		"AFF1_API_AFF1_A_L001_20261201", // earlier date, backend form
-		"AFF1_A_L003_20261215",          // earlier date, bare
+		"AFF1_API_AFF1_A_L001_20261221", // this week (Monday), backend form
+		"AFF1_A_L003_20261223",          // this week, a later day, bare
+		"AFF1_API_AFF1_A_L002_20261215", // last week: does not count
+		"AFF1_A_L004_2026122",           // malformed date: does not count
 		"AFF1_API_auto_002",             // old format: not a slot
 		"AFF1_API_AFF1_B_L004_20261201", // another ASIN
 		"AFF1_API_AFF2_A_L005_20261201", // another affiliate
-		"aff1_a_l0006_20261201",         // case and wider padding still match slot 6
+		"aff1_a_l0006_20261222",         // case and wider padding still match slot 6
 	}
-	got := missingLinkNames("AFF1", "A", 6, "20261222", stored)
+	got := missingLinkNames("AFF1", "A", 6, "20261222", "20261221", stored)
 	want := []string{"AFF1_A_L002_20261222", "AFF1_A_L004_20261222", "AFF1_A_L005_20261222"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("missingLinkNames = %v, want %v", got, want)
