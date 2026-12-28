@@ -67,8 +67,8 @@ type Config struct {
 	// Eligibility rule: the pair list comes from the weekly
 	// eligible-ASIN / eligible-affiliate tables.
 	MinASINUnits      int // an ASIN is eligible with MORE THAN this many units in the window
-	MinAffiliateUnits int // an affiliate is eligible with AT LEAST this many all-time units on the ASIN
-	WindowDays        int // length of the ASIN window ending on the week's Monday (exclusive)
+	MinAffiliateUnits int // an affiliate is eligible with AT LEAST this many units on the ASIN in the window
+	WindowDays        int // length of the window (ASIN and affiliate) ending on the week's Monday (exclusive)
 	// Affiliates never made eligible (ELIG_EXCLUDE_AFFILIATES). Default: the house
 	// affiliate AFF109246, which holds parked cross-source duplicates, not real sales.
 	ExcludeAffiliates []string
@@ -165,7 +165,7 @@ func loadConfig() (*Config, error) {
 	if cfg.MinASINUnits, err = envInt("ELIG_MIN_ASIN_UNITS", 50); err != nil {
 		return nil, err
 	}
-	if cfg.MinAffiliateUnits, err = envInt("ELIG_MIN_AFFILIATE_UNITS", 10); err != nil {
+	if cfg.MinAffiliateUnits, err = envInt("ELIG_MIN_AFFILIATE_UNITS", 50); err != nil {
 		return nil, err
 	}
 	if cfg.WindowDays, err = envInt("ELIG_WINDOW_DAYS", 90); err != nil {

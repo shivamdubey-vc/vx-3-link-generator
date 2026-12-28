@@ -119,16 +119,17 @@ The pairs come only from a weekly business rule. There is no fixed affiliate or 
 
 - **Eligible ASIN:** total `units_sold` (all affiliates, all sources) is **more than** `ELIG_MIN_ASIN_UNITS`
   (default 50) in the `ELIG_WINDOW_DAYS` (default 90) days before the week's Monday
-  (`date >= monday - 90 days AND date < monday`).
-- **Eligible affiliate for that ASIN:** their own `units_sold` on the ASIN, over **all time**, is **at least**
-  `ELIG_MIN_AFFILIATE_UNITS` (default 10).
+  (`date >= monday - 90 days AND date < monday`), and its catalog status (`{prefix}frontend_asin` pointer) is
+  `active` or `out_of_stock`. A hidden ASIN is still skipped at link time.
+- **Eligible affiliate for that ASIN:** their own `units_sold` on the ASIN, **in the same window**, is **at least**
+  `ELIG_MIN_AFFILIATE_UNITS` (default 50). The stored column is still named `units_all_time`; it holds the window's units.
 
 The house affiliate `AFF109246` is never made eligible in prod. `ELIG_EXCLUDE_AFFILIATES` (comma list) adds more
 affiliates to exclude; `AFF109246` stays excluded whatever it says. Its units still count toward an ASIN's 90-day total, because that total covers all affiliates.
 
 The report's `affiliate_id` is trimmed before grouping, so `AFF1` and `AFF1 ` count as one affiliate.
 
-Status is ignored. Units come from the active report half (`{prefix}frontend_attribution_report` pointer) for
+Conversion status is ignored. Units come from the active report half (`{prefix}frontend_attribution_report` pointer) for
 `GEO_ID`. The ASIN is the sold ASIN (the report's `asin` column).
 
 Each run does three steps, each with its own flag (all default `true`):

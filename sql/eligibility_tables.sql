@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS dev_az_eligible_affiliate_asin (
     geo_id          text        NOT NULL,
     asin            text        NOT NULL,
     affiliate_id    text        NOT NULL,  -- user.visible_id (AFF...)
-    units_all_time  numeric     NOT NULL,  -- the affiliate's all-time units_sold on the ASIN
+    units_all_time  numeric     NOT NULL,  -- the affiliate's units_sold on the ASIN in the 90-day window (old name kept)
     computed_at     timestamptz NOT NULL DEFAULT NOW(),
 
     -- Progress, written by the tool when the pair finishes. The link table is the truth

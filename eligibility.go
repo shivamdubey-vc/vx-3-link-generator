@@ -4,11 +4,13 @@ package main
 //
 //   - An ASIN is ELIGIBLE when its units_sold, summed over every affiliate and every
 //     source, is MORE THAN ELIG_MIN_ASIN_UNITS (50) in the ELIG_WINDOW_DAYS (90) days
-//     before the week's Monday: date >= monday - N days AND date < monday.
+//     before the week's Monday: date >= monday - N days AND date < monday, AND its
+//     catalog status ({prefix}frontend_asin pointer) is active or out_of_stock.
 //   - An affiliate is ELIGIBLE for an eligible ASIN when its units_sold on that ASIN,
-//     over ALL TIME, is AT LEAST ELIG_MIN_AFFILIATE_UNITS (10).
+//     in the SAME window, is AT LEAST ELIG_MIN_AFFILIATE_UNITS (50).
 //
-// Status is ignored. Units are read from the active report half (the
+// Conversion status is ignored. A hidden ASIN is not filtered here; link creation
+// skips it (asinBlockReason). Units are read from the active report half (the
 // {prefix}frontend_attribution_report pointer), restricted to GEO_ID. The results
 // are stored per week in {prefix}eligible_asin and {prefix}eligible_affiliate_asin
 // (sql/eligibility_tables.sql), and the eligible pairs feed the normal link creation.
@@ -76,20 +78,25 @@ func parseAsOf(v string, now time.Time) (time.Time, error) {
 	return weekStart(t), nil
 }
 
-// eligibleASINSQL: more than $4 units in [$2, $3), all affiliates and sources.
-func eligibleASINSQL(reportTable string) string {
+// eligibleASINSQL: more than $4 units in [$2, $3), all affiliates and sources,
+// limited to ASINs whose catalog status is active or out_of_stock.
+func eligibleASINSQL(reportTable, asinTable string) string {
 	return fmt.Sprintf(`
-		SELECT asin, SUM(units_sold)::float8
-		FROM %s
-		WHERE UPPER(geo_id) = $1
-		  AND date >= $2::date AND date < $3::date
-		  AND COALESCE(asin, '') <> ''
-		GROUP BY asin
-		HAVING SUM(units_sold) > $4
-		ORDER BY asin`, reportTable)
+		SELECT r.asin, SUM(r.units_sold)::float8
+		FROM %s r
+		WHERE UPPER(r.geo_id) = $1
+		  AND r.date >= $2::date AND r.date < $3::date
+		  AND COALESCE(r.asin, '') <> ''
+		  AND EXISTS (SELECT 1 FROM %s a
+		              WHERE a.asin = r.asin
+		                AND LOWER(BTRIM(a.asin_status)) IN ('active', 'out_of_stock'))
+		GROUP BY r.asin
+		HAVING SUM(r.units_sold) > $4
+		ORDER BY r.asin`, reportTable, asinTable)
 }
 
-// eligibleAffiliateSQL: at least $3 all-time units per (asin, affiliate) for the given ASINs.
+// eligibleAffiliateSQL: at least $3 units in [$5, $6) per (asin, affiliate) for the
+// given ASINs (the same window as the ASIN rule).
 //
 // The affiliate is grouped on BTRIM(affiliate_id), the same value the filters test
 // and the table stores. Grouping on the raw column would return "AFF1" and "AFF1 "
@@ -104,6 +111,7 @@ func eligibleAffiliateSQL(reportTable string) string {
 		  AND UPPER(geo_id) = $2
 		  AND COALESCE(BTRIM(affiliate_id), '') <> ''
 		  AND NOT (BTRIM(affiliate_id) = ANY($4))
+		  AND date >= $5::date AND date < $6::date
 		GROUP BY asin, BTRIM(affiliate_id)
 		HAVING SUM(units_sold) >= $3
 		ORDER BY asin, BTRIM(affiliate_id)`, reportTable)
@@ -149,6 +157,16 @@ func runEligibility(ctx context.Context, cfg *Config, db *DB, o eligibilityOpts)
 		return res, err
 	}
 
+	var asinTable string
+	if err := withDBRetry(ctx, "resolve asin table", func() (e error) {
+		asinTable, e = db.resolveTable(ctx, "asin")
+		return e
+	}); err != nil {
+		return res, err
+	}
+
+	from := o.WeekStart.AddDate(0, 0, -cfg.WindowDays)
+
 	var w *DB
 	if !o.DryRun && (o.RefreshASINs || o.RefreshAffiliates) {
 		var err error
@@ -180,15 +198,14 @@ func runEligibility(ctx context.Context, cfg *Config, db *DB, o eligibilityOpts)
 	switch {
 	case o.RefreshASINs && n == 0:
 		t0 := time.Now()
-		from := o.WeekStart.AddDate(0, 0, -cfg.WindowDays)
 		if err = withDBRetry(ctx, "compute eligible asins", func() (e error) {
-			asins, e = db.computeEligibleASINs(ctx, reportTable, cfg.GeoID, from, o.WeekStart, cfg.MinASINUnits)
+			asins, e = db.computeEligibleASINs(ctx, reportTable, asinTable, cfg.GeoID, from, o.WeekStart, cfg.MinASINUnits)
 			return e
 		}); err != nil {
 			return res, err
 		}
-		logf("INFO", "eligibility asins table=%s window=%s..%s out=%d sample=%s dur=%s",
-			reportTable, from.Format("2006-01-02"), o.WeekStart.AddDate(0, 0, -1).Format("2006-01-02"),
+		logf("INFO", "eligibility asins table=%s asin_table=%s statuses=active,out_of_stock window=%s..%s out=%d sample=%s dur=%s",
+			reportTable, asinTable, from.Format("2006-01-02"), o.WeekStart.AddDate(0, 0, -1).Format("2006-01-02"),
 			len(asins), sampleASINs(asins), time.Since(t0).Round(time.Millisecond))
 		if w != nil {
 			if err := withDBRetry(ctx, "store eligible asins", func() error {
@@ -223,13 +240,14 @@ func runEligibility(ctx context.Context, cfg *Config, db *DB, o eligibilityOpts)
 	case o.RefreshAffiliates && n == 0:
 		t0 := time.Now()
 		if err = withDBRetry(ctx, "compute eligible affiliates", func() (e error) {
-			pairs, e = db.computeEligibleAffiliates(ctx, reportTable, cfg.GeoID, asinList(asins), cfg.MinAffiliateUnits, cfg.ExcludeAffiliates)
+			pairs, e = db.computeEligibleAffiliates(ctx, reportTable, cfg.GeoID, asinList(asins), from, o.WeekStart, cfg.MinAffiliateUnits, cfg.ExcludeAffiliates)
 			return e
 		}); err != nil {
 			return res, err
 		}
-		logf("INFO", "eligibility affiliates table=%s asins=%d out=%d affiliates=%d sample=%s dur=%s",
-			reportTable, len(asins), len(pairs), countAffiliates(pairs), samplePairs(pairs), time.Since(t0).Round(time.Millisecond))
+		logf("INFO", "eligibility affiliates table=%s window=%s..%s asins=%d out=%d affiliates=%d sample=%s dur=%s",
+			reportTable, from.Format("2006-01-02"), o.WeekStart.AddDate(0, 0, -1).Format("2006-01-02"),
+			len(asins), len(pairs), countAffiliates(pairs), samplePairs(pairs), time.Since(t0).Round(time.Millisecond))
 		if w != nil {
 			if err := withDBRetry(ctx, "store eligible affiliates", func() error {
 				return w.upsertEligibleAffiliates(ctx, o.WeekStart, cfg.GeoID, pairs)
@@ -413,9 +431,9 @@ func (d *DB) readNoJIT(ctx context.Context, query string, args []any, scan func(
 	return rows.Err()
 }
 
-func (d *DB) computeEligibleASINs(ctx context.Context, reportTable, geo string, from, to time.Time, minUnits int) ([]asinUnits, error) {
+func (d *DB) computeEligibleASINs(ctx context.Context, reportTable, asinTable, geo string, from, to time.Time, minUnits int) ([]asinUnits, error) {
 	var out []asinUnits
-	err := d.readNoJIT(ctx, eligibleASINSQL(reportTable),
+	err := d.readNoJIT(ctx, eligibleASINSQL(reportTable, asinTable),
 		[]any{geo, from.Format("2006-01-02"), to.Format("2006-01-02"), minUnits},
 		func(r *sql.Rows) error {
 			var a asinUnits
@@ -431,13 +449,13 @@ func (d *DB) computeEligibleASINs(ctx context.Context, reportTable, geo string, 
 	return out, nil
 }
 
-func (d *DB) computeEligibleAffiliates(ctx context.Context, reportTable, geo string, asins []string, minUnits int, exclude []string) ([]pairUnits, error) {
+func (d *DB) computeEligibleAffiliates(ctx context.Context, reportTable, geo string, asins []string, from, to time.Time, minUnits int, exclude []string) ([]pairUnits, error) {
 	if len(asins) == 0 {
 		return nil, nil
 	}
 	var out []pairUnits
 	err := d.readNoJIT(ctx, eligibleAffiliateSQL(reportTable),
-		[]any{pq.Array(asins), geo, minUnits, pq.Array(nonNil(exclude))},
+		[]any{pq.Array(asins), geo, minUnits, pq.Array(nonNil(exclude)), from.Format("2006-01-02"), to.Format("2006-01-02")},
 		func(r *sql.Rows) error {
 			var p pairUnits
 			if err := r.Scan(&p.ASIN, &p.Affiliate, &p.Units); err != nil {
@@ -477,7 +495,8 @@ func (d *DB) replaceEligibleASINs(ctx context.Context, week time.Time, geo strin
 	})
 }
 
-// upsertEligibleAffiliates stores the week's pairs in one transaction. Pairs that
+// upsertEligibleAffiliates stores the week's pairs in one transaction. The
+// units_all_time column keeps its old name but holds the window's units. Pairs that
 // are no longer eligible are deleted; pairs that still are keep their progress
 // columns, so a --recompute does not restart finished work.
 func (d *DB) upsertEligibleAffiliates(ctx context.Context, week time.Time, geo string, rows []pairUnits) error {

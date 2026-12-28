@@ -50,8 +50,10 @@ func TestParseAsOf(t *testing.T) {
 
 // The rule: an ASIN needs MORE THAN the minimum, an affiliate AT LEAST the minimum.
 func TestEligibilitySQLThresholds(t *testing.T) {
-	a := eligibleASINSQL("dev_az_attribution_reports_static_1")
-	for _, want := range []string{"HAVING SUM(units_sold) > $4", "date >= $2::date AND date < $3::date", "UPPER(geo_id) = $1", "FROM dev_az_attribution_reports_static_1"} {
+	a := eligibleASINSQL("dev_az_attribution_reports_static_1", "dev_az_asin_1")
+	for _, want := range []string{"HAVING SUM(r.units_sold) > $4", "r.date >= $2::date AND r.date < $3::date", "UPPER(r.geo_id) = $1",
+		"FROM dev_az_attribution_reports_static_1 r", "FROM dev_az_asin_1 a",
+		"LOWER(BTRIM(a.asin_status)) IN ('active', 'out_of_stock')"} {
 		if !strings.Contains(a, want) {
 			t.Errorf("asin SQL missing %q", want)
 		}
@@ -60,7 +62,8 @@ func TestEligibilitySQLThresholds(t *testing.T) {
 		t.Error("asin threshold must be strictly greater than")
 	}
 	f := eligibleAffiliateSQL("dev_az_attribution_reports_static_2")
-	for _, want := range []string{"HAVING SUM(units_sold) >= $3", "asin = ANY($1)", "UPPER(geo_id) = $2", "NOT (BTRIM(affiliate_id) = ANY($4))"} {
+	for _, want := range []string{"HAVING SUM(units_sold) >= $3", "asin = ANY($1)", "UPPER(geo_id) = $2", "NOT (BTRIM(affiliate_id) = ANY($4))",
+		"date >= $5::date AND date < $6::date"} {
 		if !strings.Contains(f, want) {
 			t.Errorf("affiliate SQL missing %q", want)
 		}
@@ -69,10 +72,6 @@ func TestEligibilitySQLThresholds(t *testing.T) {
 	// row (one primary key in eligible_affiliate_asin, units summed together).
 	if !strings.Contains(f, "GROUP BY asin, BTRIM(affiliate_id)") || !strings.Contains(f, "SELECT asin, BTRIM(affiliate_id)") {
 		t.Error("affiliate SQL must select and group on BTRIM(affiliate_id)")
-	}
-	// All-time: the affiliate query must carry no date bound.
-	if strings.Contains(f, "date") {
-		t.Error("affiliate SQL must not be date-bounded (all-time rule)")
 	}
 }
 
@@ -100,8 +99,8 @@ func TestLoadConfigNeedsNoLists(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
 	}
-	if cfg.MinASINUnits != 50 || cfg.MinAffiliateUnits != 10 || cfg.WindowDays != 90 {
-		t.Errorf("defaults = %d/%d/%d, want 50/10/90", cfg.MinASINUnits, cfg.MinAffiliateUnits, cfg.WindowDays)
+	if cfg.MinASINUnits != 50 || cfg.MinAffiliateUnits != 50 || cfg.WindowDays != 90 {
+		t.Errorf("defaults = %d/%d/%d, want 50/50/90", cfg.MinASINUnits, cfg.MinAffiliateUnits, cfg.WindowDays)
 	}
 	if len(cfg.ExcludeAffiliates) != 1 || cfg.ExcludeAffiliates[0] != "AFF109246" {
 		t.Errorf("default exclude = %v, want [AFF109246]", cfg.ExcludeAffiliates)
