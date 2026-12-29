@@ -140,3 +140,66 @@ func TestProdAlwaysExcludesHouseAffiliate(t *testing.T) {
 		t.Errorf("exclude = %v, want [AFF109246 AFF1]", cfg.ExcludeAffiliates)
 	}
 }
+
+func TestMergeCarried(t *testing.T) {
+	pu := func(aff, asin string, units float64, status string) pairUnits {
+		return pairUnits{pairKey: pairKey{Affiliate: aff, ASIN: asin}, Units: units, Status: status, LinksWanted: 288}
+	}
+	tests := []struct {
+		name        string
+		computed    []pairUnits
+		previous    []pairUnits
+		want        []pairUnits
+		wantCarried int
+	}{
+		{"no previous week", []pairUnits{pu("A1", "B2", 60, "")}, nil,
+			[]pairUnits{pu("A1", "B2", 60, "")}, 0},
+		{"overlap keeps computed units",
+			[]pairUnits{pu("A1", "B2", 70, "")},
+			[]pairUnits{pu("A1", "B2", 55, "done")},
+			[]pairUnits{pu("A1", "B2", 70, "")}, 0},
+		{"carried pair keeps old units, progress cleared, sorted",
+			[]pairUnits{pu("A2", "B9", 80, "")},
+			[]pairUnits{pu("A1", "B9", 51, "done"), pu("A3", "B1", 66, "partial")},
+			[]pairUnits{
+				{pairKey: pairKey{Affiliate: "A3", ASIN: "B1"}, Units: 66},
+				{pairKey: pairKey{Affiliate: "A1", ASIN: "B9"}, Units: 51},
+				pu("A2", "B9", 80, ""),
+			}, 2},
+		{"empty computed carries everything", nil,
+			[]pairUnits{pu("A1", "B1", 50, "done")},
+			[]pairUnits{{pairKey: pairKey{Affiliate: "A1", ASIN: "B1"}, Units: 50}}, 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, carried := mergeCarried(tc.computed, tc.previous)
+			if carried != tc.wantCarried {
+				t.Errorf("carried = %d, want %d", carried, tc.wantCarried)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("got %+v\nwant %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCarriedPairsDropExcludedAffiliate(t *testing.T) {
+	prev := dropExcluded([]pairUnits{
+		{pairKey: pairKey{Affiliate: "AFF109246", ASIN: "B1"}},
+		{pairKey: pairKey{Affiliate: "A1", ASIN: "B1"}},
+	}, []string{"AFF109246"})
+	got, carried := mergeCarried(nil, prev)
+	if carried != 1 || got[0].Affiliate != "A1" {
+		t.Errorf("got %+v carried=%d, want only A1", got, carried)
+	}
+}
+
+func TestCarryFromWeekIsAMonday(t *testing.T) {
+	w, err := time.Parse("2006-01-02", carryFromWeek)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !weekStart(w).Equal(w) {
+		t.Errorf("carryFromWeek %s is not a Monday", carryFromWeek)
+	}
+}

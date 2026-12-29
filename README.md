@@ -124,6 +124,13 @@ The pairs come only from a weekly business rule. There is no fixed affiliate or 
 - **Eligible affiliate for that ASIN:** their own `units_sold` on the ASIN, **in the same window**, is **at least**
   `ELIG_MIN_AFFILIATE_UNITS` (default 50). The stored column is still named `units_all_time`; it holds the window's units.
 
+**Pairs are never dropped by the Monday refresh.** A new week stores its computed pairs **plus** every pair of
+the previous stored week, from week `2026-12-28` on (`carryFromWeek` in `eligibility.go`; the weeks before it used
+the old all-time rule and are not carried). A carried pair keeps its old units, starts as `pending`, and gets
+links only by the usual rule: a pair with all `LINK_COUNT` slots gets nothing, a partial one is topped up. The log
+line is `INFO eligibility carry-forward from_week=… computed=N carried=M total=T`. Excluded affiliates are never
+carried. `{prefix}eligible_asin` still lists only the ASINs that pass the rule that week.
+
 The house affiliate `AFF109246` is never made eligible in prod. `ELIG_EXCLUDE_AFFILIATES` (comma list) adds more
 affiliates to exclude; `AFF109246` stays excluded whatever it says. Its units still count toward an ASIN's 90-day total, because that total covers all affiliates.
 
@@ -167,8 +174,8 @@ started again with the same command, and it carries on:
 
 - **The week is computed once.** A re-run in the same week reuses the stored ASINs and pairs
   (`SKIP … week already computed, resuming`), so it works on the same pair set even if the report changed in
-  between. `--recompute` recomputes the week: pairs that are no longer eligible are deleted, and pairs that still
-  are keep their progress.
+  between. `--recompute` recomputes the week: pairs that are neither eligible nor carried from the previous week
+  are deleted, and the rest keep their progress.
 - **The link table is the truth.** Planning reads the links that exist and creates only the missing slots, so a
   restart never makes duplicates, even for a link whose response was lost.
 - **Each pair's progress is stored** on its `{prefix}eligible_affiliate_asin` row when the pair finishes:

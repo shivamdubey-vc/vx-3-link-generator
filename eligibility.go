@@ -14,12 +14,17 @@ package main
 // {prefix}frontend_attribution_report pointer), restricted to GEO_ID. The results
 // are stored per week in {prefix}eligible_asin and {prefix}eligible_affiliate_asin
 // (sql/eligibility_tables.sql), and the eligible pairs feed the normal link creation.
+//
+// Pairs are never dropped by the Monday refresh: a new week stores its computed pairs
+// plus every pair of the previous stored week (from carryFromWeek on), see
+// carryForward. Links still follow Rule 1: a pair gets its 288 slots once, ever.
 
 import (
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -30,6 +35,10 @@ const (
 	eligibleASINTable      = "eligible_asin"
 	eligibleAffiliateTable = "eligible_affiliate_asin"
 	eligibilityTimeout     = "10min" // per statement on the report half
+
+	// carryFromWeek is the first week whose pairs are carried into later weeks. The
+	// weeks before it used the old all-time rule and are never carried.
+	carryFromWeek = "2026-12-28"
 )
 
 type eligibilityOpts struct {
@@ -248,6 +257,11 @@ func runEligibility(ctx context.Context, cfg *Config, db *DB, o eligibilityOpts)
 		logf("INFO", "eligibility affiliates table=%s window=%s..%s asins=%d out=%d affiliates=%d sample=%s dur=%s",
 			reportTable, from.Format("2006-01-02"), o.WeekStart.AddDate(0, 0, -1).Format("2006-01-02"),
 			len(asins), len(pairs), countAffiliates(pairs), samplePairs(pairs), time.Since(t0).Round(time.Millisecond))
+		if ready {
+			if pairs, err = carryForward(ctx, db, cfg, o.WeekStart, pairs); err != nil {
+				return res, err
+			}
+		}
 		if w != nil {
 			if err := withDBRetry(ctx, "store eligible affiliates", func() error {
 				return w.upsertEligibleAffiliates(ctx, o.WeekStart, cfg.GeoID, pairs)
@@ -305,6 +319,77 @@ func loadPairs(ctx context.Context, db *DB, cfg *Config, week time.Time) ([]pair
 		return nil, time.Time{}, err
 	}
 	return dropExcluded(pairs, cfg.ExcludeAffiliates), at, nil
+}
+
+// carryForward adds the pairs of the latest stored week before week (and on or after
+// carryFromWeek) to the freshly computed pairs, so a pair is never dropped by the
+// Monday refresh. Each week holds the week before it, so the latest week carries every
+// pair since carryFromWeek. Links are still made by Rule 1: a carried pair whose 288
+// slots exist gets nothing.
+func carryForward(ctx context.Context, db *DB, cfg *Config, week time.Time, computed []pairUnits) ([]pairUnits, error) {
+	floor, err := time.Parse("2006-01-02", carryFromWeek)
+	if err != nil {
+		return nil, fmt.Errorf("carryFromWeek: %w", err)
+	}
+	var prev time.Time
+	var ok bool
+	if err := withDBRetry(ctx, "find previous week", func() (e error) {
+		prev, ok, e = db.previousWeek(ctx, db.table(eligibleAffiliateTable), cfg.GeoID, week, floor)
+		return e
+	}); err != nil {
+		return nil, err
+	}
+	if !ok {
+		logf("SKIP", "eligibility carry-forward: no stored week in [%s, %s)", carryFromWeek, week.Format("2006-01-02"))
+		return computed, nil
+	}
+	previous, _, err := loadPairs(ctx, db, cfg, prev)
+	if err != nil {
+		return nil, err
+	}
+	merged, carried := mergeCarried(computed, previous)
+	logf("INFO", "eligibility carry-forward from_week=%s computed=%d carried=%d total=%d",
+		prev.Format("2006-01-02"), len(computed), carried, len(merged))
+	return merged, nil
+}
+
+// mergeCarried returns computed plus every previous pair that is not in computed,
+// sorted by (asin, affiliate). A pair in both keeps its computed units; a carried
+// pair keeps its old units. Progress fields are cleared: the link table decides.
+func mergeCarried(computed, previous []pairUnits) ([]pairUnits, int) {
+	seen := make(map[pairKey]bool, len(computed))
+	out := make([]pairUnits, 0, len(computed)+len(previous))
+	for _, p := range computed {
+		seen[p.pairKey] = true
+		out = append(out, p)
+	}
+	carried := 0
+	for _, p := range previous {
+		if seen[p.pairKey] {
+			continue
+		}
+		seen[p.pairKey] = true
+		out = append(out, pairUnits{pairKey: p.pairKey, Units: p.Units})
+		carried++
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ASIN != out[j].ASIN {
+			return out[i].ASIN < out[j].ASIN
+		}
+		return out[i].Affiliate < out[j].Affiliate
+	})
+	return out, carried
+}
+
+// previousWeek returns the latest stored week in [floor, before), ok=false if none.
+func (d *DB) previousWeek(ctx context.Context, table, geo string, before, floor time.Time) (time.Time, bool, error) {
+	var w sql.NullTime
+	if err := d.db.QueryRowContext(ctx, fmt.Sprintf(
+		`SELECT MAX(week_start) FROM %s WHERE geo_id = $1 AND week_start < $2 AND week_start >= $3`, table),
+		geo, before.Format("2006-01-02"), floor.Format("2006-01-02")).Scan(&w); err != nil {
+		return time.Time{}, false, fmt.Errorf("read previous week of %s: %w", table, err)
+	}
+	return w.Time, w.Valid, nil
 }
 
 // skipFinished drops the pairs an earlier run finished. A pair counts as finished

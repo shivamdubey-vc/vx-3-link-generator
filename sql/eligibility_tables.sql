@@ -5,6 +5,8 @@
 -- One row per (week_start, geo_id, asin[, affiliate_id]); week_start is the Monday the
 -- rule was computed for. A week is computed once: a re-run of the same week reuses its
 -- rows and resumes (only --recompute recomputes it, keeping each pair's progress).
+-- A new week's pairs also include every pair of the previous stored week (from week
+-- 2026-12-28 on), so the Monday refresh never drops a pair. No column marks them.
 
 CREATE TABLE IF NOT EXISTS dev_az_eligible_asin (
     week_start   date        NOT NULL,
